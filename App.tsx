@@ -58,12 +58,10 @@ import { generateApi, songsApi, playlistsApi, getAudioUrl } from './services/api
 import { useAuth } from './context/AuthContext';
 import { useResponsive } from './context/ResponsiveContext';
 import { I18nProvider, useI18n } from './context/I18nContext';
-import { List, GraduationCap } from 'lucide-react';
+import { List } from 'lucide-react';
 import { PlaylistDetail } from './components/PlaylistDetail';
 import { Toast, ToastType } from './components/Toast';
 import { SearchPage } from './components/SearchPage';
-import { TrainingPanel } from './components/TrainingPanel';
-import { ToolsPanel } from './components/ToolsPanel';
 import { NewsPage } from './components/NewsPage';
 import { ConfirmDialog } from './components/ConfirmDialog';
 
@@ -1498,12 +1496,6 @@ function AppContent() {
             onNavigateToPlaylist={handleNavigateToPlaylist}
           />
         );
-
-      case 'training':
-        return <TrainingPanel />;
-
-      case 'tools':
-        return <ToolsPanel />;
 
       case 'news':
         return <NewsPage />;

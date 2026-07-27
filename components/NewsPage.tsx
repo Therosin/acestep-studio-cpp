@@ -214,7 +214,6 @@ export const NewsPage: React.FC = () => {
     switch (tag) {
       case 'experimental': return 'bg-amber-500/15 text-amber-600 dark:text-amber-400';
       case 'backend': return 'bg-blue-500/15 text-blue-600 dark:text-blue-400';
-      case 'training': return 'bg-purple-500/15 text-purple-600 dark:text-purple-400';
       case 'release': return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400';
       case 'feature': return 'bg-green-500/15 text-green-600 dark:text-green-400';
       case 'bugfix': return 'bg-red-500/15 text-red-600 dark:text-red-400';
