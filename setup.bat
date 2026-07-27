@@ -61,12 +61,11 @@ echo ==================================
 echo.
 echo Next steps:
 echo.
-echo   1. Start ACE-Step API (in ACE-Step folder):
-echo      cd path\to\ACE-Step
-echo      uv run acestep-api --port 8001
+echo   1. Deploy acestep-api.exe beside the official ace-lm.exe and ace-synth.exe.
+echo      set ACESTEP_API_EXE=C:\path\to\acestep-cpp\acestep-api.exe
 echo.
 echo   2. Start ACE-Step UI:
-echo      start.bat
+echo      start-all.bat
 echo.
 echo   3. Open http://localhost:3000
 echo.

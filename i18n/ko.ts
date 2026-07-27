@@ -430,7 +430,12 @@ export const ko = {
     lmModel06B: '0.6B (가장 가벼움, ~0.5 GB VRAM)',
     lmModel17B: '1.7B (균형, ~1.5 GB VRAM)',
     lmModel4B: '4B (최고 품질, ~4 GB VRAM)',
-    lmModelHint: '가사/스타일 향상에 사용되는 LLM을 제어. 없으면 자동 다운로드.',
+    lmModelHint: '가사 및 스타일 향상에 사용할 GGUF 언어 모델을 제어합니다.',
+    selectingLmDefault: 'LM 기본 모델 선택 중...',
+    applyLmDefault: 'LM 기본 모델 적용',
+    modelSwitchFailed: '모델 전환 실패',
+    modelSwitchError: '모델 전환 오류',
+    modelUnavailable: '모델을 사용할 수 없음',
 
     // CreatePanel - Transcription
     transcribing: '전사 중...',

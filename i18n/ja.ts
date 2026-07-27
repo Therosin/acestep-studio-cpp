@@ -430,7 +430,12 @@ export const ja = {
   lmModel06B: '0.6B（最軽量、〜0.5 GB VRAM）',
   lmModel17B: '1.7B（バランス、〜1.5 GB VRAM）',
   lmModel4B: '4B（最高品質、〜4 GB VRAM）',
-  lmModelHint: '歌詞/スタイル強化に使用するLLMを制御。未インストールの場合自動ダウンロード。',
+  lmModelHint: '歌詞とスタイルの強化に使用するGGUF言語モデルを制御します。',
+  selectingLmDefault: 'LMデフォルトを選択中...',
+  applyLmDefault: 'LMデフォルトを適用',
+  modelSwitchFailed: 'モデルの切り替えに失敗しました',
+  modelSwitchError: 'モデル切り替えエラー',
+  modelUnavailable: 'モデルを利用できません',
 
   // CreatePanel - Transcription
   transcribing: '文字起こし中...',

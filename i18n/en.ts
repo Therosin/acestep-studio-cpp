@@ -433,7 +433,12 @@ export const en = {
     lmModel06B: '0.6B (Lightest, ~0.5 GB VRAM)',
     lmModel17B: '1.7B (Balanced, ~1.5 GB VRAM)',
     lmModel4B: '4B (Best quality, ~4 GB VRAM)',
-    lmModelHint: 'Controls the LLM used for lyrics/style enhancement. Auto-downloads if not present.',
+    lmModelHint: 'Controls the GGUF language model used for lyrics and style enhancement.',
+    selectingLmDefault: 'Selecting LM default...',
+    applyLmDefault: 'Apply LM default',
+    modelSwitchFailed: 'Model switch failed',
+    modelSwitchError: 'Model switch error',
+    modelUnavailable: 'Model unavailable',
 
     // CreatePanel - Transcription
     transcribing: 'Transcribing...',

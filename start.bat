@@ -1,6 +1,7 @@
 @echo off
 REM ACE-Step UI Startup Script for Windows
 setlocal
+if "%ACESTEP_API_URL%"=="" set "ACESTEP_API_URL=http://localhost:8001"
 
 echo ==================================
 echo   ACE-Step UI (Windows)
@@ -31,9 +32,8 @@ for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /c:"IPv4"') do (
 
 echo Starting ACE-Step UI...
 echo.
-echo Make sure ACE-Step API is running:
-echo   cd path\to\ACE-Step
-echo   uv run acestep-api --port 8001
+echo Make sure the C++ compatibility API is running at:
+echo   %ACESTEP_API_URL%
 echo.
 echo ==================================
 echo.

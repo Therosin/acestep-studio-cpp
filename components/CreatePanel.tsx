@@ -322,16 +322,19 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
   }, [token]);
 
   // Model selection
-  const [selectedModel, setSelectedModel] = useState<string>(() => {
-    return localStorage.getItem('ace-model') || 'marcorez8/acestep-v15-xl-turbo-bf16';
-  });
+  const [selectedModel, setSelectedModel] = useState('');
   const [showModelMenu, setShowModelMenu] = useState(false);
   const [modelSwitchStatus, setModelSwitchStatus] = useState<string | null>(null);
   const [modelSwitchProgress, setModelSwitchProgress] = useState<number>(0);
-  const [modelLoadingState, setModelLoadingState] = useState<{ state: string; model: string; connected?: boolean; activeModel?: string; backendDown?: boolean }>({ state: 'ready', model: '', connected: false, backendDown: true });
+  const [modelLoadingState, setModelLoadingState] = useState<{ state: string; model: string; error?: string; connected?: boolean; activeModel?: string; backendDown?: boolean }>({ state: 'ready', model: '', connected: false, backendDown: true });
   const modelMenuRef = useRef<HTMLDivElement>(null);
   // When true, user is editing LM settings — don't overwrite with server values
   const lmEditingRef = useRef(false);
+  const modelSwitchStatusRef = useRef<string | null>(null);
+  const updateModelSwitchStatus = useCallback((status: string | null) => {
+    modelSwitchStatusRef.current = status;
+    setModelSwitchStatus(status);
+  }, []);
 
   // Poll model loading status every 2s
   React.useEffect(() => {
@@ -343,7 +346,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           setModelLoadingState({ ...data, backendDown: false });
           // Sync selectedModel with real active model (only when ready + connected)
           // Don't override during model switch (user already selected the target)
-          if (data.state === 'ready' && data.activeModel && data.connected && !modelSwitchStatus) {
+          if (data.state === 'ready' && data.activeModel && data.connected && !modelSwitchStatusRef.current) {
             setSelectedModel(prev => {
               if (prev !== data.activeModel) {
                 localStorage.setItem('ace-model', data.activeModel);
@@ -357,13 +360,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           // During loading, show the target model
           if (data.state === 'loading' && data.model) {
             setSelectedModel(data.model);
-          }
-          // Refresh models list
-          const modelsRes = await fetch('/api/generate/models');
-          if (modelsRes.ok) {
-            const modelsData = await modelsRes.json();
-            if (modelsData.models) setFetchedModels(modelsData.models);
-            if (modelsData.lm_models) setFetchedLmModels(modelsData.lm_models);
           }
         }
       } catch {
@@ -397,6 +393,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
 
   // Map model ID to short display name
   const getModelDisplayName = (modelId: string): string => {
+    if (!modelId) return t('modelUnavailable') || 'Model unavailable';
     const mapping: Record<string, string> = {
       'acestep-v15-xl-turbo': 'XL Turbo',
       'acestep-v15-xl-sft': 'XL SFT',
@@ -602,7 +599,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
       if (p.audioFormat) setAudioFormat(p.audioFormat);
       if (p.inferMethod) setInferMethod(p.inferMethod);
       if (p.lmModel) {
-        if (p.lmModel) setLmModel(p.lmModel);
+        setLmModel(p.lmModel);
         lmEditingRef.current = true;
       }
       if (p.ditModel) {
@@ -682,11 +679,15 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         const models = data.models || [];
         if (models.length > 0) {
           setFetchedModels(models);
-          // Always sync to the backend's active model
+          // Prefer the proxy's active/default model; a stored value is only a valid fallback.
           const active = models.find((m: any) => m.is_active);
-          if (active) {
-            setSelectedModel(active.name);
-            localStorage.setItem('ace-model', active.name);
+          const defaultModel = models.find((m: any) => m.name === data.default_model);
+          const storedName = localStorage.getItem('ace-model');
+          const stored = models.find((m: any) => m.name === storedName);
+          const selected = active || defaultModel || stored || models[0];
+          if (selected) {
+            setSelectedModel(selected.name);
+            localStorage.setItem('ace-model', selected.name);
           }
         }
         if (Array.isArray(data.lm_models)) {
@@ -696,9 +697,14 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         }
       }
     } catch {
-      // ignore - will use fallback model list
+      // Keep the previous inventory until the proxy is reachable again.
     }
   }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => void refreshModels(), 30_000);
+    return () => clearInterval(timer);
+  }, [refreshModels]);
 
   useEffect(() => {
     const loadModelsAndLimits = async () => {
@@ -1330,6 +1336,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
             <div className={`w-2 h-2 rounded-full ${
               modelLoadingState.state === 'loading' || modelLoadingState.state === 'unloading' ? 'bg-orange-400 animate-pulse' :
               modelLoadingState.backendDown ? 'bg-red-500' :
+              modelLoadingState.state === 'error' ? 'bg-red-500' :
               modelLoadingState.connected ? 'bg-green-500' :
               'bg-yellow-500 animate-pulse'
             }`}></div>
@@ -1337,6 +1344,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               {modelLoadingState.backendDown ? t('backendOff') || 'Backend off' :
                modelLoadingState.state === 'loading' ? t('modelLoading') || 'Loading model...' :
                modelLoadingState.state === 'unloading' ? t('modelUnloading') || 'Unloading...' :
+               modelLoadingState.state === 'error' ? modelLoadingState.error || t('modelSwitchError') || 'Model switch error' :
                modelLoadingState.connected ? 'ACE-Step v1.5' :
                t('gradioStarting') || 'Gradio starting...'}
             </span>
@@ -1383,22 +1391,31 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
                             const modelInfo = fetchedModels.find(m => m.name === model.id);
 
                             if (!modelInfo?.is_active) {
-                              setModelSwitchStatus(`Selecting ${getModelDisplayName(model.id)}...`);
+                              updateModelSwitchStatus(`Selecting ${getModelDisplayName(model.id)}...`);
                               try {
                                 const switchRes = await fetch('/api/generate/switch-model', {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
                                   body: JSON.stringify({ model: model.id, lmModel, initLlm: !!lmModel }),
                                 });
-                                const switchData = await switchRes.json();
-                                if (switchData.success) {
-                                  lmEditingRef.current = false;
-                                  fetch('/api/generate/models').then(r => r.json()).then(d => {
-                                    if (d.models) setFetchedModels(d.models);
-                                  });
+                                const switchData = await switchRes.json().catch(() => ({}));
+                                if (!switchRes.ok || !switchData.success) {
+                                  throw new Error(switchData.error || t('modelSwitchFailed') || 'Model switch failed');
                                 }
-                              } catch {}
-                              setModelSwitchStatus(null);
+                                lmEditingRef.current = false;
+                                await refreshModels();
+                                updateModelSwitchStatus(null);
+                              } catch (error) {
+                                setSelectedModel(prevModel);
+                                if (prevModel) localStorage.setItem('ace-model', prevModel);
+                                else localStorage.removeItem('ace-model');
+                                updateModelSwitchStatus(
+                                  error instanceof Error
+                                    ? error.message
+                                    : (t('modelSwitchError') || 'Model switch error'),
+                                );
+                                setTimeout(() => updateModelSwitchStatus(null), 5000);
+                              }
                             }
                           }
                         }}
@@ -2296,7 +2313,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               disabled={!!modelSwitchStatus}
               onClick={async () => {
                 if (!token) return;
-                setModelSwitchStatus('Selecting LM default...');
+                updateModelSwitchStatus(t('selectingLmDefault') || 'Selecting LM default...');
                 try {
                   const res = await fetch('/api/generate/switch-model', {
                     method: 'POST',
@@ -2304,16 +2321,17 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
                     body: JSON.stringify({ model: selectedModel, lmModel, initLlm: !!lmModel }),
                   });
                   const data = await res.json();
-                  if (data.success) {
-                    setModelSwitchStatus('');
+                  if (res.ok && data.success) {
+                    updateModelSwitchStatus(null);
                     lmEditingRef.current = false; // re-sync from server on next poll
+                    await refreshModels();
                   } else {
-                    setModelSwitchStatus(data.error || 'Failed');
-                    setTimeout(() => setModelSwitchStatus(''), 5000);
+                    updateModelSwitchStatus(data.error || t('modelSwitchFailed') || 'Model switch failed');
+                    setTimeout(() => updateModelSwitchStatus(null), 5000);
                   }
                 } catch (err) {
-                  setModelSwitchStatus('Error');
-                  setTimeout(() => setModelSwitchStatus(''), 5000);
+                  updateModelSwitchStatus(t('modelSwitchError') || 'Model switch error');
+                  setTimeout(() => updateModelSwitchStatus(null), 5000);
                 }
               }}
               className={`w-full py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-2 ${modelSwitchStatus ? 'bg-purple-800 text-purple-300 cursor-wait' : 'bg-purple-600 hover:bg-purple-700 text-white'}`}
@@ -2321,7 +2339,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               {modelSwitchStatus ? (
                 <><Loader2 size={12} className="animate-spin" /> {modelSwitchStatus}</>
               ) : (
-                'Apply LM default'
+                t('applyLmDefault') || 'Apply LM default'
               )}
             </button>
 

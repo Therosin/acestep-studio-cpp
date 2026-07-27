@@ -433,7 +433,12 @@ export const ru = {
     lmModel06B: '0.6B (самая лёгкая, ~0.5 ГБ VRAM)',
     lmModel17B: '1.7B (сбалансированная, ~1.5 ГБ VRAM)',
     lmModel4B: '4B (лучшее качество, ~4 ГБ VRAM)',
-    lmModelHint: 'Управляет LLM для улучшения текста/стиля. Автоматически скачивается, если отсутствует.',
+    lmModelHint: 'Выбирает языковую модель GGUF для улучшения текста и стиля.',
+    selectingLmDefault: 'Выбор LM по умолчанию...',
+    applyLmDefault: 'Применить LM по умолчанию',
+    modelSwitchFailed: 'Не удалось переключить модель',
+    modelSwitchError: 'Ошибка переключения модели',
+    modelUnavailable: 'Модель недоступна',
 
     // CreatePanel - Transcription
     transcribing: 'Транскрибирование...',

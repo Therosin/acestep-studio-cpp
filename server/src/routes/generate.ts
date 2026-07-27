@@ -162,7 +162,6 @@ interface GenerateBody {
   lmTopK?: number;
   lmTopP?: number;
   lmNegativePrompt?: string;
-  lmBackend?: 'pt' | 'vllm';
   lmModel?: string;
 
   // Expert Parameters
@@ -298,7 +297,6 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       lmTopK,
       lmTopP,
       lmNegativePrompt,
-      lmBackend,
       lmModel,
       referenceAudioUrl,
       sourceAudioUrl,
@@ -355,6 +353,8 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       return;
     }
 
+    const submittedDitModel = ditModel || activeLoadedModel || undefined;
+    const submittedLmModel = lmModel !== undefined ? lmModel : (activeLmModel || undefined);
     const params = {
       customMode,
       songDescription,
@@ -382,8 +382,7 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       lmTopK,
       lmTopP,
       lmNegativePrompt,
-      lmBackend,
-      lmModel,
+      lmModel: submittedLmModel,
       referenceAudioUrl,
       sourceAudioUrl,
       referenceAudioTitle,
@@ -426,7 +425,7 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       latentRescale,
       repaintMode,
       repaintStrength,
-      ditModel,
+      ditModel: submittedDitModel,
     };
 
     // Create job record in database
@@ -569,9 +568,9 @@ router.get('/status/:jobId', authMiddleware, async (req: AuthenticatedRequest, r
                     aceStatus.result.timeSignature || params.timeSignature,
                     JSON.stringify([]),
                     JSON.stringify(params),
-                    activeLoadedModel || params.ditModel || null,
-                    activeLmModel || params.lmModel || null,
-                    activeLmBackend || params.lmBackend || null,
+                    params.ditModel || null,
+                    params.lmModel ?? null,
+                    activeLmBackend,
                     aceStatus.result.generationTime || null,
                     trackLrc,
                   ]
@@ -601,9 +600,9 @@ router.get('/status/:jobId', authMiddleware, async (req: AuthenticatedRequest, r
                     aceStatus.result.timeSignature || params.timeSignature,
                     JSON.stringify([]),
                     JSON.stringify(params),
-                    activeLoadedModel || params.ditModel || null,
-                    activeLmModel || params.lmModel || null,
-                    activeLmBackend || params.lmBackend || null,
+                    params.ditModel || null,
+                    params.lmModel ?? null,
+                    activeLmBackend,
                     aceStatus.result.generationTime || null,
                     trackLrcFallback,
                   ]
@@ -799,7 +798,7 @@ router.get('/endpoints', authMiddleware, async (_req: AuthenticatedRequest, res:
 });
 
 // Model loading status (real-time) - initialized after activeLoadedModel
-let modelLoadingStatus: { state: string; model: string; progress?: string } = {
+let modelLoadingStatus: { state: string; model: string; progress?: string; error?: string } = {
   state: 'ready',
   model: '',
 };
@@ -815,7 +814,9 @@ router.get('/model-status', async (_req, res: Response) => {
       const data = health?.data || health;
       // The C++ proxy reports its process-wide defaults directly.
       if (data.loaded_model) activeLoadedModel = data.loaded_model;
-      activeLmModel = data.loaded_lm_model || '';
+      if (data.loaded_lm_model !== undefined) {
+        activeLmModel = data.loaded_lm_model || '';
+      }
       // VRAM optimization flags
       if (data.offload_to_cpu !== undefined) activeOffloadToCpu = data.offload_to_cpu;
       if (data.chunked_ffn !== undefined) activeChunkedFfn = data.chunked_ffn;
@@ -828,7 +829,7 @@ router.get('/model-status', async (_req, res: Response) => {
     connected: gradioAlive,
     activeModel: activeLoadedModel,
     activeLmModel,
-    activeLmBackend: 'cpp',
+    activeLmBackend,
     offloadToCpu: activeOffloadToCpu,
     chunkedFfn: activeChunkedFfn,
     pinnedMemory: activePinnedMemory,
@@ -888,6 +889,35 @@ const activeLmBackend = 'cpp';
 let activeOffloadToCpu: boolean = false;
 let activeChunkedFfn: number = 2;
 let activePinnedMemory: boolean = false;
+let modelSwitchVersion = 0;
+
+interface ProxyModelInventory {
+  models: Array<{ name: string; is_active?: boolean; is_loaded?: boolean }>;
+  default_model?: string | null;
+  lm_models: Array<{ name: string; is_active?: boolean; is_loaded?: boolean }>;
+  loaded_lm_model?: string | null;
+  llm_initialized?: boolean;
+}
+
+async function fetchModelInventory(): Promise<ProxyModelInventory> {
+  const apiRes = await fetch(`${config.acestep.apiUrl}/v1/models`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!apiRes.ok) {
+    const detail = await apiRes.text().catch(() => '');
+    console.error(`[Models] Proxy inventory failed: ${apiRes.status} ${detail}`);
+    throw new Error(`Proxy model inventory failed (${apiRes.status})`);
+  }
+  const payload = await apiRes.json() as any;
+  const raw = payload?.data || payload;
+  return {
+    models: Array.isArray(raw?.models) ? raw.models : [],
+    default_model: typeof raw?.default_model === 'string' ? raw.default_model : null,
+    lm_models: Array.isArray(raw?.lm_models) ? raw.lm_models : [],
+    loaded_lm_model: typeof raw?.loaded_lm_model === 'string' ? raw.loaded_lm_model : null,
+    llm_initialized: raw?.llm_initialized === true,
+  };
+}
 
 router.post('/switch-model', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   const { model, lmModel, initLlm } = req.body;
@@ -897,11 +927,28 @@ router.post('/switch-model', authMiddleware, async (req: AuthenticatedRequest, r
   }
 
   const ACESTEP_API = config.acestep.apiUrl;
+  const switchVersion = ++modelSwitchVersion;
 
   modelLoadingStatus = { state: 'loading', model };
   console.log(`[Model] Selecting defaults: DiT=${model}, LM=${lmModel || 'disabled'}`);
 
   try {
+    const inventory = await fetchModelInventory();
+    if (!inventory.models.some(item => item.name === model)) {
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: 'Unknown model' };
+      }
+      res.status(400).json({ error: 'Unknown model' });
+      return;
+    }
+    if (lmModel && !inventory.lm_models.some(item => item.name === lmModel)) {
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: 'Unknown LM model' };
+      }
+      res.status(400).json({ error: 'Unknown LM model' });
+      return;
+    }
+
     // This updates defaults for future submissions; queued tasks retain their snapshot.
     const initRes = await fetch(`${ACESTEP_API}/v1/init`, {
       method: 'POST',
@@ -917,7 +964,9 @@ router.post('/switch-model', authMiddleware, async (req: AuthenticatedRequest, r
     if (!initRes.ok) {
       const errText = await initRes.text().catch(() => '');
       console.error(`[Model] /v1/init failed: ${initRes.status} ${errText}`);
-      modelLoadingStatus = { state: 'error', model: errText || `HTTP ${initRes.status}` };
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: errText || `HTTP ${initRes.status}` };
+      }
       res.status(500).json({ error: `Model switch failed: ${errText || initRes.status}` });
       return;
     }
@@ -928,47 +977,46 @@ router.post('/switch-model', authMiddleware, async (req: AuthenticatedRequest, r
     // Check for error in response body (Gradio returns 200 with error in JSON)
     if (result?.code && result.code >= 400) {
       console.error(`[Model] Switch failed (API error):`, result.error);
-      modelLoadingStatus = { state: 'error', model: result.error || 'Unknown error' };
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: result.error || 'Unknown error' };
+      }
       res.status(500).json({ error: `Model switch failed: ${result.error}` });
       return;
     }
 
-    activeLoadedModel = result?.data?.loaded_model || model;
-    activeLmModel = result?.data?.loaded_lm_model || '';
-    console.log(`[Model] Active defaults: DiT=${activeLoadedModel}, LM=${activeLmModel || 'disabled'}`);
-    modelLoadingStatus = { state: 'ready', model };
+    if (switchVersion === modelSwitchVersion) {
+      activeLoadedModel = result?.data?.loaded_model || model;
+      activeLmModel = result?.data?.loaded_lm_model || '';
+      console.log(`[Model] Active defaults: DiT=${activeLoadedModel}, LM=${activeLmModel || 'disabled'}`);
+      modelLoadingStatus = { state: 'ready', model };
+    }
 
     console.log(`[Model] Default changed to ${model}; queued work was not modified`);
     res.json({ success: true, model, result: result?.data || result });
   } catch (error: any) {
     console.error(`[Model] Switch failed:`, error);
-    modelLoadingStatus = { state: 'error', model: error.message };
+    if (switchVersion === modelSwitchVersion) {
+      modelLoadingStatus = { state: 'error', model, error: error.message };
+    }
     res.status(500).json({ error: `Model switch failed: ${error.message}` });
   }
 });
 
 router.get('/models', async (_req, res: Response) => {
   try {
-    const apiRes = await fetch(`${config.acestep.apiUrl}/v1/models`, {
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!apiRes.ok) {
-      const detail = await apiRes.text().catch(() => '');
-      res.status(apiRes.status).json({ error: detail || `Model inventory failed (${apiRes.status})` });
-      return;
-    }
-    const payload = await apiRes.json() as any;
-    const inventory = payload?.data || payload;
+    const inventory = await fetchModelInventory();
     res.json({
-      models: Array.isArray(inventory.models)
-        ? inventory.models.map((model: any) => ({
-            ...model,
+      models: inventory.models.map((model) => ({
+            name: model.name,
             is_active: model.is_active ?? model.name === inventory.default_model,
             is_preloaded: model.is_loaded !== false,
-          }))
-        : [],
+          })),
       default_model: inventory.default_model || null,
-      lm_models: Array.isArray(inventory.lm_models) ? inventory.lm_models : [],
+      lm_models: inventory.lm_models.map((model) => ({
+        name: model.name,
+        is_active: model.is_active ?? model.name === inventory.loaded_lm_model,
+        is_preloaded: model.is_loaded !== false,
+      })),
       loaded_lm_model: inventory.loaded_lm_model || null,
       llm_initialized: inventory.llm_initialized === true,
     });
@@ -976,7 +1024,7 @@ router.get('/models', async (_req, res: Response) => {
 
   } catch (error) {
     console.error('Models error:', error);
-    res.status(500).json({ error: (error as Error).message });
+    res.status(502).json({ error: 'Model inventory is unavailable' });
   }
 });
 

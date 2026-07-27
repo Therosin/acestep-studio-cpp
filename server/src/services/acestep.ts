@@ -318,7 +318,6 @@ export interface GenerationParams {
   lmTopK?: number;
   lmTopP?: number;
   lmNegativePrompt?: string;
-  lmBackend?: 'pt' | 'vllm';
   lmModel?: string;
 
   // Expert Parameters

@@ -430,7 +430,12 @@ export const zh = {
     lmModel06B: '0.6B（最轻量，~0.5 GB 显存）',
     lmModel17B: '1.7B（均衡，~1.5 GB 显存）',
     lmModel4B: '4B（最佳质量，~4 GB 显存）',
-    lmModelHint: '控制用于歌词/风格增强的 LLM。如不存在将自动下载。',
+    lmModelHint: '控制用于歌词和风格增强的 GGUF 语言模型。',
+    selectingLmDefault: '正在选择 LM 默认模型...',
+    applyLmDefault: '应用 LM 默认模型',
+    modelSwitchFailed: '模型切换失败',
+    modelSwitchError: '模型切换错误',
+    modelUnavailable: '模型不可用',
 
     // CreatePanel - Transcription
     transcribing: '转录中...',
