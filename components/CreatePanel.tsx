@@ -197,7 +197,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
   const [audioFormat, setAudioFormat] = useState<'mp3' | 'flac'>('mp3');
   const [inferenceSteps, setInferenceSteps] = useState(12);
   const [inferMethod, setInferMethod] = useState<'ode' | 'sde'>('ode');
-  const [lmBackend, setLmBackend] = useState<'pt' | 'vllm'>('pt');
   const [lmModel, setLmModel] = useState('');
   const [shift, setShift] = useState(3.0);
 
@@ -306,7 +305,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
       if (s.audioFormat !== undefined) setAudioFormat(s.audioFormat as 'mp3' | 'flac');
       // inferenceSteps — auto-determined by model via useEffect
       if (s.inferMethod !== undefined) setInferMethod(s.inferMethod as 'ode' | 'sde');
-      // lmModel and lmBackend are synced from server — don't restore from localStorage
+      // LM selection is synced from the proxy inventory.
       if (s.shift !== undefined) setShift(s.shift as number);
       if (s.lmTemperature !== undefined) setLmTemperature(s.lmTemperature as number);
       if (s.lmCfgScale !== undefined) setLmCfgScale(s.lmCfgScale as number);
@@ -353,10 +352,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               return prev;
             });
             // Sync LM from server — unless user is actively editing settings
-            if (!lmEditingRef.current) {
-              if (data.activeLmModel) setLmModel(data.activeLmModel);
-              if (data.activeLmBackend) setLmBackend(data.activeLmBackend);
-            }
+            if (!lmEditingRef.current) setLmModel(data.activeLmModel || '');
           }
           // During loading, show the target model
           if (data.state === 'loading' && data.model) {
@@ -367,6 +363,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           if (modelsRes.ok) {
             const modelsData = await modelsRes.json();
             if (modelsData.models) setFetchedModels(modelsData.models);
+            if (modelsData.lm_models) setFetchedLmModels(modelsData.lm_models);
           }
         }
       } catch {
@@ -378,26 +375,16 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
   }, []);
   
   // Available models fetched from backend
-  const [fetchedModels, setFetchedModels] = useState<{ name: string; is_active: boolean; is_preloaded: boolean }[]>([]);
+  const [fetchedModels, setFetchedModels] = useState<{
+    name: string;
+    is_active: boolean;
+    is_preloaded: boolean;
+    supported_task_types?: string[];
+  }[]>([]);
+  const [fetchedLmModels, setFetchedLmModels] = useState<{ name: string; is_active?: boolean }[]>([]);
 
-  // Fallback model list when backend is unavailable
   const availableModels = useMemo(() => {
-    // Known models in preferred display order
-    const FIXED_ORDER = [
-      'acestep-v15-xl-turbo',
-      'acestep-v15-xl-sft',
-      'marcorez8/acestep-v15-xl-turbo-bf16',
-      'acestep-v15-xl-merge-sft-turbo',
-    ];
-    if (fetchedModels.length > 0) {
-      const ordered = FIXED_ORDER.filter(id => fetchedModels.some(m => m.name === id));
-      // Add any server models not in fixed order (custom/converted/merged)
-      for (const m of fetchedModels) {
-        if (!ordered.includes(m.name)) ordered.push(m.name);
-      }
-      return ordered.map(id => ({ id, name: id }));
-    }
-    return FIXED_ORDER.map(id => ({ id, name: id }));
+    return fetchedModels.map(model => ({ id: model.name, name: model.name }));
   }, [fetchedModels]);
 
   // Model metadata
@@ -544,12 +531,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
       setGuidanceScale(7.0);
       setUseAdg(true);
     }
-    // LM backend: XL models (~19GB) don't fit with vLLM (~9GB) on 24GB
-    if (selectedModel.includes('xl')) {
-      setLmBackend('pt');
-    } else {
-      setLmBackend('vllm');
-    }
   }, [selectedModel]);
 
   // Load generation parameters from JSON file
@@ -620,9 +601,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
       if (p.enhance !== undefined) setEnhance(p.enhance);
       if (p.audioFormat) setAudioFormat(p.audioFormat);
       if (p.inferMethod) setInferMethod(p.inferMethod);
-      if (p.lmModel || p.lmBackend) {
+      if (p.lmModel) {
         if (p.lmModel) setLmModel(p.lmModel);
-        if (p.lmBackend) setLmBackend(p.lmBackend);
         lmEditingRef.current = true;
       }
       if (p.ditModel) {
@@ -708,6 +688,11 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
             setSelectedModel(active.name);
             localStorage.setItem('ace-model', active.name);
           }
+        }
+        if (Array.isArray(data.lm_models)) {
+          setFetchedLmModels(data.lm_models);
+          const activeLm = data.lm_models.find((model: any) => model.is_active);
+          if (!lmEditingRef.current) setLmModel(activeLm?.name || '');
         }
       }
     } catch {
@@ -885,8 +870,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           temperature: lmTemperature,
           topK: lmTopK > 0 ? lmTopK : undefined,
           topP: lmTopP,
-          lmModel: lmModel || 'acestep-5Hz-lm-0.6B',
-          lmBackend: lmBackend || 'pt',
         }, token);
         if (result.lyrics) setLyrics(result.lyrics);
         if (result.bpm && result.bpm > 0 && bpm === 0) setBpm(result.bpm);
@@ -908,8 +891,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           temperature: lmTemperature,
           topK: lmTopK > 0 ? lmTopK : undefined,
           topP: lmTopP,
-          lmModel: lmModel || 'acestep-5Hz-lm-0.6B',
-          lmBackend: lmBackend || 'pt',
           vocalLanguage: vocalLanguage || 'en',
         }, token);
 
@@ -1215,7 +1196,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         enhance,
         audioFormat,
         inferMethod,
-        lmBackend,
         lmModel,
         shift,
         lmTemperature,
@@ -1288,8 +1268,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         enhance: false,
         audioFormat: 'mp3' as const,
         inferMethod: 'ode' as const,
-        lmBackend: 'pt' as const,
-        lmModel: 'acestep-5Hz-lm-0.6B',
+        lmModel,
         shift: 3.0,
         taskType: 'text2music',
         getLrc: true,
@@ -1399,42 +1378,17 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
 
                           // All model-dependent settings auto-switch via useEffect on selectedModel
 
-                          // Download if not on disk, switch model via backend
+                          // Select the proxy default used by future Gradio submissions.
                           if (model.id !== prevModel && token) {
                             const modelInfo = fetchedModels.find(m => m.name === model.id);
 
-                            // Download first if not on disk
-                            if (modelInfo && !modelInfo.is_preloaded) {
-                              setModelSwitchStatus(`Скачивание ${getModelDisplayName(model.id)}...`);
-                              try {
-                                const dlRes = await fetch(`/api/generate/download-model?model=${encodeURIComponent(model.id)}`, { headers: { Authorization: `Bearer ${token}` } });
-                                const reader = dlRes.body?.getReader();
-                                if (reader) {
-                                  while (true) {
-                                    const { done, value } = await reader.read();
-                                    if (done) break;
-                                    const text = new TextDecoder().decode(value);
-                                    if (text.includes('"done"')) break;
-                                    if (text.includes('"error"')) { setModelSwitchStatus(null); return; }
-                                    const pctMatch = text.match(/(\d+)%/);
-                                    if (pctMatch) setModelSwitchStatus(`⬇ ${pctMatch[1]}%`);
-                                  }
-                                }
-                                setModelSwitchStatus(null);
-                                fetch('/api/generate/models').then(r => r.json()).then(d => {
-                                  if (d.models) setFetchedModels(d.models);
-                                });
-                              } catch { setModelSwitchStatus(null); return; }
-                            }
-
-                            // Switch Gradio to new model
                             if (!modelInfo?.is_active) {
-                              setModelSwitchStatus(`Загрузка ${getModelDisplayName(model.id)}...`);
+                              setModelSwitchStatus(`Selecting ${getModelDisplayName(model.id)}...`);
                               try {
                                 const switchRes = await fetch('/api/generate/switch-model', {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-                                  body: JSON.stringify({ model: model.id, lmModel, lmBackend }),
+                                  body: JSON.stringify({ model: model.id, lmModel, initLlm: !!lmModel }),
                                 });
                                 const switchData = await switchRes.json();
                                 if (switchData.success) {
@@ -2320,20 +2274,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               </div>
             </div>
 
-            {/* LM Backend */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{t('lmBackendLabel') || 'LM Backend'}</label>
-              <select
-                value={lmBackend}
-                onChange={e => { setLmBackend(e.target.value as 'pt' | 'vllm'); lmEditingRef.current = true; }}
-                className="w-full bg-zinc-50 dark:bg-black/20 border border-zinc-200 dark:border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-900 dark:text-white focus:outline-none cursor-pointer [&>option]:bg-white [&>option]:dark:bg-zinc-800 [&>option]:text-zinc-900 [&>option]:dark:text-white"
-              >
-                <option value="vllm">{t('lmBackendVllm') || 'VLLM (~9.2 GB VRAM)'}</option>
-                <option value="pt">{t('lmBackendPt') || 'PT (~1.6 GB VRAM)'}</option>
-              </select>
-              <p className="text-[10px] text-zinc-500">{t('lmBackendHint') || 'vLLM uses CUDA graphs for faster LLM inference'}</p>
-            </div>
-
             {/* LM Model */}
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{t('lmModelLabel')}</label>
@@ -2342,9 +2282,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
                 onChange={(e) => { setLmModel(e.target.value); lmEditingRef.current = true; }}
                 className="w-full bg-zinc-50 dark:bg-black/20 border border-zinc-200 dark:border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-900 dark:text-white focus:outline-none cursor-pointer [&>option]:bg-white [&>option]:dark:bg-zinc-800 [&>option]:text-zinc-900 [&>option]:dark:text-white"
               >
-                <option value="acestep-5Hz-lm-0.6B">{t('lmModel06B')}</option>
-                <option value="acestep-5Hz-lm-1.7B">{t('lmModel17B')}</option>
-                <option value="acestep-5Hz-lm-4B">{t('lmModel4B')}</option>
+                <option value="">Disabled</option>
+                {fetchedLmModels.map(model => (
+                  <option key={model.name} value={model.name}>{model.name}</option>
+                ))}
               </select>
               <p className="text-[10px] text-zinc-500">{t('lmModelHint')}</p>
             </div>
@@ -2352,15 +2293,15 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
             {/* Apply LM Settings button */}
             <button
               type="button"
-              disabled={!!modelSwitchStatus || !lmModel}
+              disabled={!!modelSwitchStatus}
               onClick={async () => {
-                if (!token || !lmModel) return;
-                setModelSwitchStatus(`${t('applyingLmSettings') || 'Restarting pipeline'}...`);
+                if (!token) return;
+                setModelSwitchStatus('Selecting LM default...');
                 try {
                   const res = await fetch('/api/generate/switch-model', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-                    body: JSON.stringify({ model: selectedModel, lmModel, lmBackend }),
+                    body: JSON.stringify({ model: selectedModel, lmModel, initLlm: !!lmModel }),
                   });
                   const data = await res.json();
                   if (data.success) {
@@ -2380,7 +2321,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               {modelSwitchStatus ? (
                 <><Loader2 size={12} className="animate-spin" /> {modelSwitchStatus}</>
               ) : (
-                t('applyLmSettings') || 'Apply LM Settings (restart pipeline)'
+                'Apply LM default'
               )}
             </button>
 
