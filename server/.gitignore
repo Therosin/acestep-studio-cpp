@@ -1,0 +1,11 @@
+node_modules/
+dist/
+!audio-editor/dist/
+
+# Environment files (keep templates)
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
