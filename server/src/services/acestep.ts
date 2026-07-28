@@ -116,20 +116,10 @@ async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> 
 
   try {
     if (existsSync(filePath)) {
-      // Gradio Audio component uses type="filepath" — Python gets a path string.
-      // Copy file into Gradio's temp directory with correct filename+extension.
-      // Return FileData pointing to the temp copy — Gradio recognizes its own
-      // temp paths and passes them directly to Python without re-downloading.
-      const filename = path.basename(filePath);
-      const gradioTmpDir = path.resolve(ACESTEP_DIR, '..', 'temp', 'gradio', `ref-${Date.now()}`);
-      await mkdir(gradioTmpDir, { recursive: true });
-      const tmpPath = path.join(gradioTmpDir, filename);
-      await copyFile(filePath, tmpPath);
-      return {
-        path: tmpPath,
-        orig_name: filename,
-        meta: { _type: 'gradio.FileData' },
-      };
+      // Upload the local file through the Gradio upload endpoint so the API
+      // receives a gradio-upload/{uuid}/{name} token inside its tmpDir —
+      // the only path resolveInputFile will accept.
+      return handle_file(filePath);
     }
     if (audioUrl.startsWith('http')) {
       return handle_file(audioUrl);
@@ -318,7 +308,6 @@ export interface GenerationParams {
   lmTopK?: number;
   lmTopP?: number;
   lmNegativePrompt?: string;
-  lmBackend?: 'pt' | 'vllm';
   lmModel?: string;
 
   // Expert Parameters
@@ -418,80 +407,6 @@ let isProcessingQueue = false;
 // Health check - verify Gradio app is reachable
 export async function checkSpaceHealth(): Promise<boolean> {
   return isGradioAvailable();
-}
-
-// ---------------------------------------------------------------------------
-// Model switching — call /v1/init to change the active DiT model
-// ---------------------------------------------------------------------------
-
-async function getActiveModel(): Promise<string | null> {
-  try {
-    const res = await fetch(`${ACESTEP_API}/v1/models`);
-    if (!res.ok) return null;
-    const data = await res.json() as any;
-    const models = data?.data?.models || data?.models || [];
-    return models[0]?.name || null;
-  } catch {
-    return null;
-  }
-}
-
-// HuggingFace repo mapping for auto-download
-const MODEL_HF_REPOS: Record<string, string> = {
-  'acestep-v15-xl-turbo': 'ACE-Step/acestep-v15-xl-turbo',
-  'acestep-v15-xl-sft': 'ACE-Step/acestep-v15-xl-sft',
-  'marcorez8/acestep-v15-xl-turbo-bf16': 'marcorez8/acestep-v15-xl-turbo-bf16',
-};
-
-async function ensureModelDownloaded(ditModel: string): Promise<void> {
-  if (process.env.DISABLE_AUTO_DOWNLOAD === '1') {
-    console.log(`[Model] Auto-download disabled, skipping '${ditModel}'`);
-    return;
-  }
-  const checkpointsDir = path.join(ACESTEP_DIR, 'checkpoints');
-  const modelDir = path.join(checkpointsDir, ditModel);
-  if (existsSync(modelDir)) return; // already downloaded
-
-  const hfRepo = MODEL_HF_REPOS[ditModel];
-  if (!hfRepo) {
-    console.warn(`[Model] Unknown model '${ditModel}', skipping auto-download`);
-    return;
-  }
-
-  console.log(`[Model] Auto-downloading '${hfRepo}' to '${modelDir}'...`);
-  const pythonPath = resolvePythonPath(ACESTEP_DIR);
-  const { execSync } = await import('child_process');
-  try {
-    execSync(
-      `"${pythonPath}" -m huggingface_hub.commands.huggingface_cli download ${hfRepo} --local-dir "${modelDir}"`,
-      { stdio: 'inherit', timeout: 3600_000, env: { ...process.env, HF_HUB_ENABLE_HF_TRANSFER: '1', PYTHONIOENCODING: 'utf-8' } }
-    );
-    console.log(`[Model] Downloaded '${ditModel}' successfully`);
-  } catch (err) {
-    console.error(`[Model] Failed to download '${ditModel}':`, err);
-    throw new Error(`Failed to download model '${ditModel}'`);
-  }
-}
-
-async function switchModelIfNeeded(ditModel: string): Promise<void> {
-  const activeModel = await getActiveModel();
-  if (activeModel === ditModel) return; // already loaded, no-op
-
-  // Auto-download if not on disk
-  await ensureModelDownloaded(ditModel);
-
-  console.log(`[Model] Switching from '${activeModel ?? 'unknown'}' to '${ditModel}'`);
-  const res = await fetch(`${ACESTEP_API}/v1/init`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: ditModel, init_llm: false }),
-  });
-
-  if (!res.ok) {
-    const err = await res.text().catch(() => '');
-    throw new Error(`Model switch to '${ditModel}' failed: ${res.status} ${err}`);
-  }
-  console.log(`[Model] Switched to '${ditModel}'`);
 }
 
 // Discover endpoints (for compatibility)
@@ -619,8 +534,8 @@ async function processGenerationViaGradio(
   params: GenerationParams,
   job: ActiveJob,
 ): Promise<void> {
-  // Note: model switching is handled via /switch-model endpoint (Gradio pipeline restart).
-  // The /v1/init API is only available in FastAPI mode (acestep-api), not Gradio pipeline.
+  // Model selection is process-wide proxy state; this Gradio call keeps the
+  // pinned ACE-Step 1.5 argument contract unchanged.
 
   const client = await getGradioClient();
   const args = await buildGradioArgs(params);
@@ -630,20 +545,7 @@ async function processGenerationViaGradio(
 
   job.stage = 'generating';
 
-  // Signal that generation is in progress (blocks model switch)
-  let setGenFlag: ((v: boolean) => void) | undefined;
-  try {
-    const genModule = await import('../routes/generate.js');
-    setGenFlag = genModule.setGenerationInProgress;
-    setGenFlag?.(true);
-  } catch {}
-
-  let result;
-  try {
-    result = await client.predict('/generation_wrapper', args);
-  } finally {
-    setGenFlag?.(false);
-  }
+  const result = await client.predict('/generation_wrapper', args);
   const data = result.data as unknown[];
 
   if (!Array.isArray(data) || data.length === 0) {

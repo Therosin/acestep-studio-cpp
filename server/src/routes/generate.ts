@@ -162,7 +162,6 @@ interface GenerateBody {
   lmTopK?: number;
   lmTopP?: number;
   lmNegativePrompt?: string;
-  lmBackend?: 'pt' | 'vllm';
   lmModel?: string;
 
   // Expert Parameters
@@ -298,7 +297,6 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       lmTopK,
       lmTopP,
       lmNegativePrompt,
-      lmBackend,
       lmModel,
       referenceAudioUrl,
       sourceAudioUrl,
@@ -355,6 +353,8 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       return;
     }
 
+    const submittedDitModel = ditModel || activeLoadedModel || undefined;
+    const submittedLmModel = lmModel !== undefined ? lmModel : (activeLmModel || undefined);
     const params = {
       customMode,
       songDescription,
@@ -382,8 +382,7 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       lmTopK,
       lmTopP,
       lmNegativePrompt,
-      lmBackend,
-      lmModel,
+      lmModel: submittedLmModel,
       referenceAudioUrl,
       sourceAudioUrl,
       referenceAudioTitle,
@@ -426,7 +425,7 @@ router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response
       latentRescale,
       repaintMode,
       repaintStrength,
-      ditModel,
+      ditModel: submittedDitModel,
     };
 
     // Create job record in database
@@ -569,9 +568,9 @@ router.get('/status/:jobId', authMiddleware, async (req: AuthenticatedRequest, r
                     aceStatus.result.timeSignature || params.timeSignature,
                     JSON.stringify([]),
                     JSON.stringify(params),
-                    activeLoadedModel || params.ditModel || null,
-                    activeLmModel || params.lmModel || null,
-                    activeLmBackend || params.lmBackend || null,
+                    params.ditModel || null,
+                    params.lmModel ?? null,
+                    activeLmBackend,
                     aceStatus.result.generationTime || null,
                     trackLrc,
                   ]
@@ -601,9 +600,9 @@ router.get('/status/:jobId', authMiddleware, async (req: AuthenticatedRequest, r
                     aceStatus.result.timeSignature || params.timeSignature,
                     JSON.stringify([]),
                     JSON.stringify(params),
-                    activeLoadedModel || params.ditModel || null,
-                    activeLmModel || params.lmModel || null,
-                    activeLmBackend || params.lmBackend || null,
+                    params.ditModel || null,
+                    params.lmModel ?? null,
+                    activeLmBackend,
                     aceStatus.result.generationTime || null,
                     trackLrcFallback,
                   ]
@@ -799,12 +798,11 @@ router.get('/endpoints', authMiddleware, async (_req: AuthenticatedRequest, res:
 });
 
 // Model loading status (real-time) - initialized after activeLoadedModel
-let modelLoadingStatus: { state: string; model: string; progress?: string } = {
+let modelLoadingStatus: { state: string; model: string; progress?: string; error?: string } = {
   state: 'ready',
-  model: 'marcorez8/acestep-v15-xl-turbo-bf16',
+  model: '',
 };
 
-let lmSynced = false;
 router.get('/model-status', async (_req, res: Response) => {
   // Check real Gradio health (includes LM info)
   let gradioAlive = false;
@@ -814,10 +812,11 @@ router.get('/model-status', async (_req, res: Response) => {
       gradioAlive = true;
       const health = await r.json() as any;
       const data = health?.data || health;
-      // Sync model info from Gradio on every poll
-      if (data.dit_model) activeLoadedModel = data.dit_model;
-      if (data.lm_model) activeLmModel = data.lm_model;
-      if (data.lm_backend) activeLmBackend = data.lm_backend;
+      // The C++ proxy reports its process-wide defaults directly.
+      if (data.loaded_model) activeLoadedModel = data.loaded_model;
+      if (data.loaded_lm_model !== undefined) {
+        activeLmModel = data.loaded_lm_model || '';
+      }
       // VRAM optimization flags
       if (data.offload_to_cpu !== undefined) activeOffloadToCpu = data.offload_to_cpu;
       if (data.chunked_ffn !== undefined) activeChunkedFfn = data.chunked_ffn;
@@ -883,98 +882,91 @@ router.get('/system-info', async (_req, res: Response) => {
   res.json(data);
 });
 
-// Hot-swap model via Gradio /v1/init API (no process restart)
-const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'marcorez8/acestep-v15-xl-turbo-bf16';
-let activeLoadedModel: string = DEFAULT_MODEL;
-let activeLmModel: string = process.env.INIT_LLM === 'false' ? '' : 'acestep-5Hz-lm-0.6B';
-let activeLmBackend: string = process.env.INIT_LLM === 'false' ? '' : 'pt';
+// Cached display state; `/health` remains authoritative.
+let activeLoadedModel = '';
+let activeLmModel = '';
+const activeLmBackend = 'cpp';
 let activeOffloadToCpu: boolean = false;
 let activeChunkedFfn: number = 2;
 let activePinnedMemory: boolean = false;
+let modelSwitchVersion = 0;
 
-// Reset model state when pipeline restarts after crash
-// Only reset variables — do NOT call resetGradioClient or switch-model here,
-// Gradio isn't ready yet. The next health poll will reconnect automatically.
-import('../services/pipeline-manager.js').then(({ pipelineManager }) => {
-  pipelineManager.onRestart(() => {
-    console.log('[Model] Pipeline restarted — resetting model state to defaults');
-    activeLoadedModel = DEFAULT_MODEL;
-    activeLmModel = 'acestep-5Hz-lm-0.6B';
-    activeLmBackend = 'pt';
-    modelLoadingStatus = { state: 'idle', model: '' };
-    generationInProgress = false;
+interface ProxyModelInventory {
+  models: Array<{ name: string; is_active?: boolean; is_loaded?: boolean }>;
+  default_model?: string | null;
+  lm_models: Array<{ name: string; is_active?: boolean; is_loaded?: boolean }>;
+  loaded_lm_model?: string | null;
+  llm_initialized?: boolean;
+}
+
+async function fetchModelInventory(): Promise<ProxyModelInventory> {
+  const apiRes = await fetch(`${config.acestep.apiUrl}/v1/models`, {
+    signal: AbortSignal.timeout(5000),
   });
-}).catch(() => {});
-
-// Generation lock — prevents switch-model during active generation
-let generationInProgress = false;
-export function setGenerationInProgress(v: boolean) { generationInProgress = v; }
+  if (!apiRes.ok) {
+    const detail = await apiRes.text().catch(() => '');
+    console.error(`[Models] Proxy inventory failed: ${apiRes.status} ${detail}`);
+    throw new Error(`Proxy model inventory failed (${apiRes.status})`);
+  }
+  const payload = await apiRes.json() as any;
+  const raw = payload?.data || payload;
+  return {
+    models: Array.isArray(raw?.models) ? raw.models : [],
+    default_model: typeof raw?.default_model === 'string' ? raw.default_model : null,
+    lm_models: Array.isArray(raw?.lm_models) ? raw.lm_models : [],
+    loaded_lm_model: typeof raw?.loaded_lm_model === 'string' ? raw.loaded_lm_model : null,
+    llm_initialized: raw?.llm_initialized === true,
+  };
+}
 
 router.post('/switch-model', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
-  const { model, lmModel, lmBackend } = req.body;
+  const { model, lmModel, initLlm } = req.body;
   if (!model) {
     res.status(400).json({ error: 'model required' });
     return;
   }
 
-  const { resetGradioClient } = await import('../services/gradio-client.js');
-  const { pipelineManager } = await import('../services/pipeline-manager.js');
   const ACESTEP_API = config.acestep.apiUrl;
-
-  // Wait for active generation to finish before switching model
-  // CUDA graph capture during generation = instant crash
-  if (generationInProgress) {
-    console.log('[Model] Waiting for active generation to finish before switching...');
-    const maxWait = 600_000; // 10 min max
-    const start = Date.now();
-    while (generationInProgress && Date.now() - start < maxWait) {
-      await new Promise(r => setTimeout(r, 500));
-    }
-    if (generationInProgress) {
-      res.status(503).json({ error: 'Generation still in progress after timeout' });
-      return;
-    }
-    console.log('[Model] Generation finished, proceeding with switch');
-  }
-
-  // Pause health checks during model switch to prevent zombie kill
-  pipelineManager.pauseHealthCheck();
-
-  // Check if DiT is actually changing
-  const ditBasename = (n: string) => n.replace(/^.*\//, '').replace(/[\\/]+$/, '');
-  const ditChanging = ditBasename(model) !== ditBasename(activeLoadedModel);
-
-  if (ditChanging) {
-    modelLoadingStatus = { state: 'unloading', model: activeLoadedModel };
-    console.log(`[Model] Unloading current DiT: ${activeLoadedModel}`);
-    await new Promise(r => setTimeout(r, 500));
-  }
+  const switchVersion = ++modelSwitchVersion;
 
   modelLoadingStatus = { state: 'loading', model };
-  if (ditChanging) {
-    console.log(`[Model] Switching DiT to: ${model}${lmModel ? `, LM to: ${lmModel}` : ''}`);
-  } else {
-    console.log(`[Model] Reloading LM: ${lmModel || 'default'}${lmBackend ? ` (${lmBackend})` : ''}`);
-  }
+  console.log(`[Model] Selecting defaults: DiT=${model}, LM=${lmModel || 'disabled'}`);
 
   try {
-    // Call Gradio's /v1/init — handles unload, download, and reload in-process
+    const inventory = await fetchModelInventory();
+    if (!inventory.models.some(item => item.name === model)) {
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: 'Unknown model' };
+      }
+      res.status(400).json({ error: 'Unknown model' });
+      return;
+    }
+    if (lmModel && !inventory.lm_models.some(item => item.name === lmModel)) {
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: 'Unknown LM model' };
+      }
+      res.status(400).json({ error: 'Unknown LM model' });
+      return;
+    }
+
+    // This updates defaults for future submissions; queued tasks retain their snapshot.
     const initRes = await fetch(`${ACESTEP_API}/v1/init`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model,
-        init_llm: !!lmModel,
+        init_llm: typeof initLlm === 'boolean' ? initLlm : !!lmModel,
         lm_model_path: lmModel || undefined,
-        lm_backend: lmBackend || 'pt',
       }),
-      signal: AbortSignal.timeout(300_000), // 5 min timeout for model download + load
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!initRes.ok) {
       const errText = await initRes.text().catch(() => '');
       console.error(`[Model] /v1/init failed: ${initRes.status} ${errText}`);
-      modelLoadingStatus = { state: 'error', model: errText || `HTTP ${initRes.status}` };
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: errText || `HTTP ${initRes.status}` };
+      }
       res.status(500).json({ error: `Model switch failed: ${errText || initRes.status}` });
       return;
     }
@@ -985,240 +977,54 @@ router.post('/switch-model', authMiddleware, async (req: AuthenticatedRequest, r
     // Check for error in response body (Gradio returns 200 with error in JSON)
     if (result?.code && result.code >= 400) {
       console.error(`[Model] Switch failed (API error):`, result.error);
-      modelLoadingStatus = { state: 'error', model: result.error || 'Unknown error' };
+      if (switchVersion === modelSwitchVersion) {
+        modelLoadingStatus = { state: 'error', model, error: result.error || 'Unknown error' };
+      }
       res.status(500).json({ error: `Model switch failed: ${result.error}` });
       return;
     }
 
-    // Reset Gradio client to reconnect with new model state
-    resetGradioClient();
+    if (switchVersion === modelSwitchVersion) {
+      activeLoadedModel = result?.data?.loaded_model || model;
+      activeLmModel = result?.data?.loaded_lm_model || '';
+      console.log(`[Model] Active defaults: DiT=${activeLoadedModel}, LM=${activeLmModel || 'disabled'}`);
+      modelLoadingStatus = { state: 'ready', model };
+    }
 
-    activeLoadedModel = result?.data?.loaded_model || model;
-    activeLmModel = result?.data?.loaded_lm_model || lmModel || activeLmModel;
-    if (lmBackend) activeLmBackend = lmBackend;
-    // Parse LM status for backend info (e.g. "Model: ...\nDevice: ...")
-    const lmStatus = result?.data?.lm_status || '';
-    if (lmStatus.includes('Low GPU Memory Mode: True')) activeLmBackend = 'pt';
-    console.log(`[Model] Active: DiT=${activeLoadedModel}, LM=${activeLmModel} (${activeLmBackend})`);
-    modelLoadingStatus = { state: 'ready', model };
-
-    console.log(`[Model] Switched to ${model} successfully (in-process, no restart)`);
-    pipelineManager.resumeHealthCheck();
+    console.log(`[Model] Default changed to ${model}; queued work was not modified`);
     res.json({ success: true, model, result: result?.data || result });
   } catch (error: any) {
     console.error(`[Model] Switch failed:`, error);
-    modelLoadingStatus = { state: 'error', model: error.message };
-    pipelineManager.resumeHealthCheck();
+    if (switchVersion === modelSwitchVersion) {
+      modelLoadingStatus = { state: 'error', model, error: error.message };
+    }
     res.status(500).json({ error: `Model switch failed: ${error.message}` });
   }
 });
 
-// Download model with SSE progress
-router.get('/download-model', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
-  const model = req.query.model as string;
-  if (!model) {
-    res.status(400).json({ error: 'model parameter required' });
-    return;
-  }
-
-  if (process.env.DISABLE_AUTO_DOWNLOAD === '1') {
-    res.status(403).json({ error: 'Auto-download is disabled. Set DISABLE_AUTO_DOWNLOAD=0 or remove the env var to enable.' });
-    return;
-  }
-
-  const MODEL_HF_REPOS: Record<string, string> = {
-    'acestep-v15-xl-turbo': 'ACE-Step/acestep-v15-xl-turbo',
-    'acestep-v15-xl-sft': 'ACE-Step/acestep-v15-xl-sft',
-    'marcorez8/acestep-v15-xl-turbo-bf16': 'marcorez8/acestep-v15-xl-turbo-bf16',
-    'acestep-v15-xl-merge-sft-turbo': 'jeankassio/acestep_v1.5_merge_sft_turbo_xl',
-  };
-
-  const hfRepo = MODEL_HF_REPOS[model];
-  if (!hfRepo) {
-    res.status(400).json({ error: `Unknown model: ${model}` });
-    return;
-  }
-
-  const ACESTEP_DIR = process.env.ACESTEP_PATH || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../ACE-Step-1.5');
-  const modelDir = path.join(ACESTEP_DIR, 'checkpoints', model);
-
-  // SSE headers
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  const send = (data: any) => res.write(`data: ${JSON.stringify(data)}\n\n`);
-
-  send({ status: 'downloading', model, message: `Downloading ${model}...` });
-
-  // Download via huggingface-cli (same as all other models, with progress bar)
-  const { spawn } = await import('child_process');
-  const pythonPath = resolvePythonPath(ACESTEP_DIR);
-  const proc = spawn(pythonPath, [
-    '-m', 'huggingface_hub.commands.huggingface_cli', 'download', hfRepo, '--local-dir', modelDir
-  ], {
-    env: { ...process.env, PYTHONIOENCODING: 'utf-8', HF_HUB_ENABLE_HF_TRANSFER: '1' },
-  });
-
-  proc.stdout?.on('data', (chunk: Buffer) => {
-    const line = chunk.toString().trim();
-    if (line) send({ status: 'progress', message: line });
-  });
-  proc.stderr?.on('data', (chunk: Buffer) => {
-    const line = chunk.toString().trim();
-    if (line && !line.includes('Warning')) send({ status: 'progress', message: line });
-  });
-  proc.on('close', async (code) => {
-    if (code === 0) {
-      // Post-process: rename safetensors + copy config from reference model
-      try {
-        const { readdirSync, existsSync, copyFileSync, renameSync } = await import('fs');
-        // Rename first .safetensors to model.safetensors if needed
-        if (!existsSync(path.join(modelDir, 'model.safetensors'))) {
-          const files = readdirSync(modelDir).filter(f => f.endsWith('.safetensors'));
-          if (files.length > 0) {
-            renameSync(path.join(modelDir, files[0]), path.join(modelDir, 'model.safetensors'));
-            send({ status: 'progress', message: `Renamed ${files[0]} → model.safetensors` });
-          }
-        }
-        // Copy config.json from xl-sft if missing
-        if (!existsSync(path.join(modelDir, 'config.json'))) {
-          const refDir = path.join(ACESTEP_DIR, 'checkpoints', 'acestep-v15-xl-sft');
-          for (const fname of ['config.json', 'configuration_acestep_v15.py', 'silence_latent.pt']) {
-            const src = path.join(refDir, fname);
-            if (existsSync(src)) {
-              copyFileSync(src, path.join(modelDir, fname));
-              send({ status: 'progress', message: `Copied ${fname} from xl-sft` });
-            }
-          }
-        }
-      } catch (e) {
-        send({ status: 'progress', message: `Post-process warning: ${e}` });
-      }
-      send({ status: 'done', model, message: 'Download complete' });
-    } else {
-      send({ status: 'error', model, message: `Download failed (exit ${code})` });
-    }
-    res.end();
-  });
-
-  req.on('close', () => proc.kill());
-});
-
 router.get('/models', async (_req, res: Response) => {
   try {
-    const ACESTEP_DIR = process.env.ACESTEP_PATH || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../ACE-Step-1.5');
-    const checkpointsDir = path.join(ACESTEP_DIR, 'checkpoints');
-
-    // All known DiT models from Gradio's model_downloader.py registry:
-    // - MAIN_MODEL_COMPONENTS includes "acestep-v15-turbo" (bundled with main download)
-    // - SUBMODEL_REGISTRY includes the rest (separate HuggingFace repos, auto-downloaded on init)
-    // XL (4B) models only — ACE-Step Studio
-    const ALL_DIT_MODELS = [
-      'acestep-v15-xl-turbo',                    // XL Turbo (8 steps, no CFG)
-      'acestep-v15-xl-sft',                      // XL SFT (50 steps, with CFG)
-      'marcorez8/acestep-v15-xl-turbo-bf16',     // XL Turbo BF16 (community, smaller)
-      'acestep-v15-xl-merge-sft-turbo',          // XL SFT+Turbo merge (community, 50 steps)
-    ];
-
-    // Query Gradio /v1/models to get the currently loaded/active model
-    let activeModel: string | null = null;
-    try {
-      const apiRes = await fetch(`${config.acestep.apiUrl}/v1/models`);
-      if (apiRes.ok) {
-        const data = await apiRes.json() as any;
-        const gradioModels = data?.data?.models || data?.models || [];
-        if (gradioModels.length > 0) {
-          activeModel = gradioModels[0]?.name || null;
-        }
-      }
-    } catch {
-      // Gradio API unavailable
-    }
-
-    // Check which models are downloaded (exist on disk)
-    // Matches Gradio's handler.py check_model_exists() and get_available_acestep_v15_models()
-    const { existsSync, statSync } = await import('fs');
-    const downloaded = new Set<string>();
-    for (const model of ALL_DIT_MODELS) {
-      const modelPath = path.join(checkpointsDir, model);
-      try {
-        if (existsSync(modelPath) && statSync(modelPath).isDirectory()) {
-          downloaded.add(model);
-        }
-      } catch { /* skip */ }
-    }
-
-    // Scan for any additional models on disk not in the registry
-    // Detects: user-converted (BF16), merged, community, or LoRA-trained models
-    // A valid model folder contains at least one .safetensors file
-    try {
-      const { readdirSync } = await import('fs');
-      for (const entry of readdirSync(checkpointsDir)) {
-        const entryPath = path.join(checkpointsDir, entry);
-        try {
-          if (!statSync(entryPath).isDirectory()) continue;
-          // Skip known non-model dirs (LM models, VAE, embeddings)
-          if (entry.startsWith('acestep-5Hz-lm-') || entry === 'vae' || entry.startsWith('Qwen')) continue;
-          // Check if folder contains safetensors files (= it's a model)
-          const files = readdirSync(entryPath);
-          const hasSafetensors = files.some((f: string) => f.endsWith('.safetensors'));
-          if (hasSafetensors) {
-            downloaded.add(entry);
-            if (!ALL_DIT_MODELS.includes(entry)) {
-              ALL_DIT_MODELS.push(entry);
-            }
-          }
-        } catch { /* skip unreadable entries */ }
-      }
-      // Also scan nested dirs (e.g. marcorez8/acestep-v15-xl-turbo-bf16)
-      for (const entry of readdirSync(checkpointsDir)) {
-        const entryPath = path.join(checkpointsDir, entry);
-        try {
-          if (!statSync(entryPath).isDirectory()) continue;
-          // Check for nested model folders (HuggingFace org/repo style)
-          for (const sub of readdirSync(entryPath)) {
-            const subPath = path.join(entryPath, sub);
-            if (!statSync(subPath).isDirectory()) continue;
-            const subFiles = readdirSync(subPath);
-            if (subFiles.some((f: string) => f.endsWith('.safetensors'))) {
-              const fullName = `${entry}/${sub}`;
-              downloaded.add(fullName);
-              if (!ALL_DIT_MODELS.includes(fullName)) {
-                ALL_DIT_MODELS.push(fullName);
-              }
-            }
-          }
-        } catch { /* skip */ }
-      }
-    } catch { /* checkpoints dir may not exist */ }
-
-    const KNOWN_MODELS = new Set([
-      'acestep-v15-xl-turbo',
-      'acestep-v15-xl-sft',
-      'marcorez8/acestep-v15-xl-turbo-bf16',
-      'acestep-v15-xl-merge-sft-turbo',
-    ]);
-
-    const models = ALL_DIT_MODELS.map(name => ({
-      name,
-      is_active: name === activeModel || name === activeLoadedModel,
-      is_preloaded: downloaded.has(name),
-      is_custom: !KNOWN_MODELS.has(name),
-    }));
-
-    // Sort: active first, then downloaded, then alphabetical
-    models.sort((a, b) => {
-      if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
-      if (a.is_preloaded !== b.is_preloaded) return a.is_preloaded ? -1 : 1;
-      return a.name.localeCompare(b.name);
+    const inventory = await fetchModelInventory();
+    res.json({
+      models: inventory.models.map((model) => ({
+            name: model.name,
+            is_active: model.is_active ?? model.name === inventory.default_model,
+            is_preloaded: model.is_loaded !== false,
+          })),
+      default_model: inventory.default_model || null,
+      lm_models: inventory.lm_models.map((model) => ({
+        name: model.name,
+        is_active: model.is_active ?? model.name === inventory.loaded_lm_model,
+        is_preloaded: model.is_loaded !== false,
+      })),
+      loaded_lm_model: inventory.loaded_lm_model || null,
+      llm_initialized: inventory.llm_initialized === true,
     });
+    return;
 
-    res.json({ models });
   } catch (error) {
     console.error('Models error:', error);
-    res.status(500).json({ error: (error as Error).message });
+    res.status(502).json({ error: 'Model inventory is unavailable' });
   }
 });
 

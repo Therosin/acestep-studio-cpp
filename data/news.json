@@ -43,24 +43,5 @@
       "ko": "백엔드를 REST API에서 Gradio API로 마이그레이션하여 ACE-Step과 직접 통신합니다. 이 버전은 실험적입니다 — 버그를 발견하면 GitHub에서 issue 또는 PR을 생성해 주세요."
     },
     "tags": ["backend", "experimental"]
-  },
-  {
-    "id": "v1-training-experimental",
-    "date": "2025-02-09",
-    "title": {
-      "en": "LoRA Training (Experimental)",
-      "ru": "LoRA-обучение (экспериментально)",
-      "zh": "LoRA 训练（实验性）",
-      "ja": "LoRA トレーニング（実験的）",
-      "ko": "LoRA 훈련 (실험적)"
-    },
-    "body": {
-      "en": "The training feature is now available but still experimental. You may encounter bugs during dataset building, preprocessing, or training. Bug reports and PRs are welcome!",
-      "ru": "Функция обучения теперь доступна, но пока экспериментальная. Возможны баги при создании датасета, предобработке или обучении. Баг-репорты и PR приветствуются!",
-      "zh": "训练功能现已可用，但仍处于实验阶段。在数据集构建、预处理或训练过程中可能会遇到错误。欢迎提交 bug 报告和 PR！",
-      "ja": "トレーニング機能が利用可能になりましたが、まだ実験的です。データセット構築、前処理、トレーニング中にバグが発生する可能性があります。バグレポートと PR を歓迎します！",
-      "ko": "훈련 기능이 사용 가능하지만 아직 실험적입니다. 데이터셋 구축, 전처리, 훈련 중 버그가 발생할 수 있습니다. 버그 리포트와 PR을 환영합니다!"
-    },
-    "tags": ["training", "experimental"]
   }
 ]

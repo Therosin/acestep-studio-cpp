@@ -197,7 +197,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
   const [audioFormat, setAudioFormat] = useState<'mp3' | 'flac'>('mp3');
   const [inferenceSteps, setInferenceSteps] = useState(12);
   const [inferMethod, setInferMethod] = useState<'ode' | 'sde'>('ode');
-  const [lmBackend, setLmBackend] = useState<'pt' | 'vllm'>('pt');
   const [lmModel, setLmModel] = useState('');
   const [shift, setShift] = useState(3.0);
 
@@ -250,15 +249,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
 
   const [maxDurationWithLm, setMaxDurationWithLm] = useState(240);
   const [maxDurationWithoutLm, setMaxDurationWithoutLm] = useState(240);
-
-  // LoRA Parameters
-  const [showLoraPanel, setShowLoraPanel] = useState(false);
-  const [loraPath, setLoraPath] = useState('./lora_output/final/adapter');
-  const [loraLoaded, setLoraLoaded] = useState(false);
-  const [loraEnabled, setLoraEnabled] = useState(true);
-  const [loraScale, setLoraScale] = useState(1.0);
-  const [loraError, setLoraError] = useState<string | null>(null);
-  const [isLoraLoading, setIsLoraLoading] = useState(false);
 
   // Load settings from server on mount
   const settingsLoadedRef = useRef(false);
@@ -315,7 +305,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
       if (s.audioFormat !== undefined) setAudioFormat(s.audioFormat as 'mp3' | 'flac');
       // inferenceSteps — auto-determined by model via useEffect
       if (s.inferMethod !== undefined) setInferMethod(s.inferMethod as 'ode' | 'sde');
-      // lmModel and lmBackend are synced from server — don't restore from localStorage
+      // LM selection is synced from the proxy inventory.
       if (s.shift !== undefined) setShift(s.shift as number);
       if (s.lmTemperature !== undefined) setLmTemperature(s.lmTemperature as number);
       if (s.lmCfgScale !== undefined) setLmCfgScale(s.lmCfgScale as number);
@@ -332,17 +322,19 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
   }, [token]);
 
   // Model selection
-  const [selectedModel, setSelectedModel] = useState<string>(() => {
-    return localStorage.getItem('ace-model') || 'marcorez8/acestep-v15-xl-turbo-bf16';
-  });
+  const [selectedModel, setSelectedModel] = useState('');
   const [showModelMenu, setShowModelMenu] = useState(false);
   const [modelSwitchStatus, setModelSwitchStatus] = useState<string | null>(null);
   const [modelSwitchProgress, setModelSwitchProgress] = useState<number>(0);
-  const [modelLoadingState, setModelLoadingState] = useState<{ state: string; model: string; connected?: boolean; activeModel?: string; backendDown?: boolean }>({ state: 'ready', model: '', connected: false, backendDown: true });
+  const [modelLoadingState, setModelLoadingState] = useState<{ state: string; model: string; error?: string; connected?: boolean; activeModel?: string; backendDown?: boolean }>({ state: 'ready', model: '', connected: false, backendDown: true });
   const modelMenuRef = useRef<HTMLDivElement>(null);
-  const previousModelRef = useRef<string>(selectedModel);
   // When true, user is editing LM settings — don't overwrite with server values
   const lmEditingRef = useRef(false);
+  const modelSwitchStatusRef = useRef<string | null>(null);
+  const updateModelSwitchStatus = useCallback((status: string | null) => {
+    modelSwitchStatusRef.current = status;
+    setModelSwitchStatus(status);
+  }, []);
 
   // Poll model loading status every 2s
   React.useEffect(() => {
@@ -354,7 +346,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           setModelLoadingState({ ...data, backendDown: false });
           // Sync selectedModel with real active model (only when ready + connected)
           // Don't override during model switch (user already selected the target)
-          if (data.state === 'ready' && data.activeModel && data.connected && !modelSwitchStatus) {
+          if (data.state === 'ready' && data.activeModel && data.connected && !modelSwitchStatusRef.current) {
             setSelectedModel(prev => {
               if (prev !== data.activeModel) {
                 localStorage.setItem('ace-model', data.activeModel);
@@ -363,20 +355,11 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               return prev;
             });
             // Sync LM from server — unless user is actively editing settings
-            if (!lmEditingRef.current) {
-              if (data.activeLmModel) setLmModel(data.activeLmModel);
-              if (data.activeLmBackend) setLmBackend(data.activeLmBackend);
-            }
+            if (!lmEditingRef.current) setLmModel(data.activeLmModel || '');
           }
           // During loading, show the target model
           if (data.state === 'loading' && data.model) {
             setSelectedModel(data.model);
-          }
-          // Refresh models list
-          const modelsRes = await fetch('/api/generate/models');
-          if (modelsRes.ok) {
-            const modelsData = await modelsRes.json();
-            if (modelsData.models) setFetchedModels(modelsData.models);
           }
         }
       } catch {
@@ -388,26 +371,16 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
   }, []);
   
   // Available models fetched from backend
-  const [fetchedModels, setFetchedModels] = useState<{ name: string; is_active: boolean; is_preloaded: boolean }[]>([]);
+  const [fetchedModels, setFetchedModels] = useState<{
+    name: string;
+    is_active: boolean;
+    is_preloaded: boolean;
+    supported_task_types?: string[];
+  }[]>([]);
+  const [fetchedLmModels, setFetchedLmModels] = useState<{ name: string; is_active?: boolean }[]>([]);
 
-  // Fallback model list when backend is unavailable
   const availableModels = useMemo(() => {
-    // Known models in preferred display order
-    const FIXED_ORDER = [
-      'acestep-v15-xl-turbo',
-      'acestep-v15-xl-sft',
-      'marcorez8/acestep-v15-xl-turbo-bf16',
-      'acestep-v15-xl-merge-sft-turbo',
-    ];
-    if (fetchedModels.length > 0) {
-      const ordered = FIXED_ORDER.filter(id => fetchedModels.some(m => m.name === id));
-      // Add any server models not in fixed order (custom/converted/merged)
-      for (const m of fetchedModels) {
-        if (!ordered.includes(m.name)) ordered.push(m.name);
-      }
-      return ordered.map(id => ({ id, name: id }));
-    }
-    return FIXED_ORDER.map(id => ({ id, name: id }));
+    return fetchedModels.map(model => ({ id: model.name, name: model.name }));
   }, [fetchedModels]);
 
   // Model metadata
@@ -420,6 +393,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
 
   // Map model ID to short display name
   const getModelDisplayName = (modelId: string): string => {
+    if (!modelId) return t('modelUnavailable') || 'Model unavailable';
     const mapping: Record<string, string> = {
       'acestep-v15-xl-turbo': 'XL Turbo',
       'acestep-v15-xl-sft': 'XL SFT',
@@ -554,103 +528,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
       setGuidanceScale(7.0);
       setUseAdg(true);
     }
-    // LM backend: XL models (~19GB) don't fit with vLLM (~9GB) on 24GB
-    if (selectedModel.includes('xl')) {
-      setLmBackend('pt');
-    } else {
-      setLmBackend('vllm');
-    }
   }, [selectedModel]);
-
-  // Auto-unload LoRA when model changes
-  useEffect(() => {
-    if (previousModelRef.current !== selectedModel && loraLoaded) {
-      void handleLoraUnload();
-    }
-    previousModelRef.current = selectedModel;
-  }, [selectedModel, loraLoaded]);
-
-  // Auto-disable thinking and ADG when LoRA is loaded
-  useEffect(() => {
-    if (loraLoaded) {
-      if (thinking) setThinking(false);
-      if (useAdg) setUseAdg(false);
-    }
-  }, [loraLoaded]);
-
-  // LoRA API handlers
-  const handleLoraToggle = async () => {
-    if (!token) {
-      setLoraError('Please sign in to use LoRA');
-      return;
-    }
-    if (!loraPath.trim()) {
-      setLoraError('Please enter a LoRA path');
-      return;
-    }
-
-    setIsLoraLoading(true);
-    setLoraError(null);
-
-    try {
-      if (loraLoaded) {
-        await handleLoraUnload();
-      } else {
-        const result = await generateApi.loadLora({ lora_path: loraPath }, token);
-        setLoraLoaded(true);
-        console.log('LoRA loaded:', result?.message);
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'LoRA operation failed';
-      setLoraError(message);
-      console.error('LoRA error:', err);
-    } finally {
-      setIsLoraLoading(false);
-    }
-  };
-
-  const handleLoraUnload = async () => {
-    if (!token) return;
-    
-    setIsLoraLoading(true);
-    setLoraError(null);
-
-    try {
-      const result = await generateApi.unloadLora(token);
-      setLoraLoaded(false);
-      console.log('LoRA unloaded:', result?.message);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to unload LoRA';
-      setLoraError(message);
-      console.error('Unload error:', err);
-    } finally {
-      setIsLoraLoading(false);
-    }
-  };
-
-  const handleLoraScaleChange = async (newScale: number) => {
-    setLoraScale(newScale);
-
-    if (!token || !loraLoaded) return;
-
-    try {
-      await generateApi.setLoraScale({ scale: newScale }, token);
-    } catch (err) {
-      console.error('Failed to set LoRA scale:', err);
-    }
-  };
-
-  const handleLoraEnabledToggle = async () => {
-    if (!token || !loraLoaded) return;
-    const newEnabled = !loraEnabled;
-    setLoraEnabled(newEnabled);
-    try {
-      await generateApi.toggleLora({ enabled: newEnabled }, token);
-    } catch (err) {
-      console.error('Failed to toggle LoRA:', err);
-      setLoraEnabled(!newEnabled); // revert on error
-    }
-  };
 
   // Load generation parameters from JSON file
   const handleLoadParamsFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -720,9 +598,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
       if (p.enhance !== undefined) setEnhance(p.enhance);
       if (p.audioFormat) setAudioFormat(p.audioFormat);
       if (p.inferMethod) setInferMethod(p.inferMethod);
-      if (p.lmModel || p.lmBackend) {
-        if (p.lmModel) setLmModel(p.lmModel);
-        if (p.lmBackend) setLmBackend(p.lmBackend);
+      if (p.lmModel) {
+        setLmModel(p.lmModel);
         lmEditingRef.current = true;
       }
       if (p.ditModel) {
@@ -802,18 +679,32 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         const models = data.models || [];
         if (models.length > 0) {
           setFetchedModels(models);
-          // Always sync to the backend's active model
+          // Prefer the proxy's active/default model; a stored value is only a valid fallback.
           const active = models.find((m: any) => m.is_active);
-          if (active) {
-            setSelectedModel(active.name);
-            localStorage.setItem('ace-model', active.name);
+          const defaultModel = models.find((m: any) => m.name === data.default_model);
+          const storedName = localStorage.getItem('ace-model');
+          const stored = models.find((m: any) => m.name === storedName);
+          const selected = active || defaultModel || stored || models[0];
+          if (selected) {
+            setSelectedModel(selected.name);
+            localStorage.setItem('ace-model', selected.name);
           }
+        }
+        if (Array.isArray(data.lm_models)) {
+          setFetchedLmModels(data.lm_models);
+          const activeLm = data.lm_models.find((model: any) => model.is_active);
+          if (!lmEditingRef.current) setLmModel(activeLm?.name || '');
         }
       }
     } catch {
-      // ignore - will use fallback model list
+      // Keep the previous inventory until the proxy is reachable again.
     }
   }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => void refreshModels(), 30_000);
+    return () => clearInterval(timer);
+  }, [refreshModels]);
 
   useEffect(() => {
     const loadModelsAndLimits = async () => {
@@ -985,8 +876,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           temperature: lmTemperature,
           topK: lmTopK > 0 ? lmTopK : undefined,
           topP: lmTopP,
-          lmModel: lmModel || 'acestep-5Hz-lm-0.6B',
-          lmBackend: lmBackend || 'pt',
         }, token);
         if (result.lyrics) setLyrics(result.lyrics);
         if (result.bpm && result.bpm > 0 && bpm === 0) setBpm(result.bpm);
@@ -1008,8 +897,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           temperature: lmTemperature,
           topK: lmTopK > 0 ? lmTopK : undefined,
           topP: lmTopP,
-          lmModel: lmModel || 'acestep-5Hz-lm-0.6B',
-          lmBackend: lmBackend || 'pt',
           vocalLanguage: vocalLanguage || 'en',
         }, token);
 
@@ -1315,7 +1202,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         enhance,
         audioFormat,
         inferMethod,
-        lmBackend,
         lmModel,
         shift,
         lmTemperature,
@@ -1364,7 +1250,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         fadeOutDuration: fadeOutDuration > 0 ? fadeOutDuration : undefined,
         repaintMode: taskType === 'repaint' ? repaintMode : undefined,
         repaintStrength: taskType === 'repaint' ? repaintStrength : undefined,
-        loraLoaded,
       } : {
         // Simple mode — isolated defaults, no custom mode bleed-through
         customMode: false,
@@ -1389,13 +1274,11 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
         enhance: false,
         audioFormat: 'mp3' as const,
         inferMethod: 'ode' as const,
-        lmBackend: 'pt' as const,
-        lmModel: 'acestep-5Hz-lm-0.6B',
+        lmModel,
         shift: 3.0,
         taskType: 'text2music',
         getLrc: true,
         getScores: false,
-        loraLoaded,
       });
     }
 
@@ -1453,6 +1336,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
             <div className={`w-2 h-2 rounded-full ${
               modelLoadingState.state === 'loading' || modelLoadingState.state === 'unloading' ? 'bg-orange-400 animate-pulse' :
               modelLoadingState.backendDown ? 'bg-red-500' :
+              modelLoadingState.state === 'error' ? 'bg-red-500' :
               modelLoadingState.connected ? 'bg-green-500' :
               'bg-yellow-500 animate-pulse'
             }`}></div>
@@ -1460,6 +1344,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               {modelLoadingState.backendDown ? t('backendOff') || 'Backend off' :
                modelLoadingState.state === 'loading' ? t('modelLoading') || 'Loading model...' :
                modelLoadingState.state === 'unloading' ? t('modelUnloading') || 'Unloading...' :
+               modelLoadingState.state === 'error' ? modelLoadingState.error || t('modelSwitchError') || 'Model switch error' :
                modelLoadingState.connected ? 'ACE-Step v1.5' :
                t('gradioStarting') || 'Gradio starting...'}
             </span>
@@ -1501,52 +1386,36 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
 
                           // All model-dependent settings auto-switch via useEffect on selectedModel
 
-                          // Download if not on disk, switch model via backend
+                          // Select the proxy default used by future Gradio submissions.
                           if (model.id !== prevModel && token) {
                             const modelInfo = fetchedModels.find(m => m.name === model.id);
 
-                            // Download first if not on disk
-                            if (modelInfo && !modelInfo.is_preloaded) {
-                              setModelSwitchStatus(`Скачивание ${getModelDisplayName(model.id)}...`);
-                              try {
-                                const dlRes = await fetch(`/api/generate/download-model?model=${encodeURIComponent(model.id)}`, { headers: { Authorization: `Bearer ${token}` } });
-                                const reader = dlRes.body?.getReader();
-                                if (reader) {
-                                  while (true) {
-                                    const { done, value } = await reader.read();
-                                    if (done) break;
-                                    const text = new TextDecoder().decode(value);
-                                    if (text.includes('"done"')) break;
-                                    if (text.includes('"error"')) { setModelSwitchStatus(null); return; }
-                                    const pctMatch = text.match(/(\d+)%/);
-                                    if (pctMatch) setModelSwitchStatus(`⬇ ${pctMatch[1]}%`);
-                                  }
-                                }
-                                setModelSwitchStatus(null);
-                                fetch('/api/generate/models').then(r => r.json()).then(d => {
-                                  if (d.models) setFetchedModels(d.models);
-                                });
-                              } catch { setModelSwitchStatus(null); return; }
-                            }
-
-                            // Switch Gradio to new model
                             if (!modelInfo?.is_active) {
-                              setModelSwitchStatus(`Загрузка ${getModelDisplayName(model.id)}...`);
+                              updateModelSwitchStatus(`Selecting ${getModelDisplayName(model.id)}...`);
                               try {
                                 const switchRes = await fetch('/api/generate/switch-model', {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-                                  body: JSON.stringify({ model: model.id, lmModel, lmBackend }),
+                                  body: JSON.stringify({ model: model.id, lmModel, initLlm: !!lmModel }),
                                 });
-                                const switchData = await switchRes.json();
-                                if (switchData.success) {
-                                  lmEditingRef.current = false;
-                                  fetch('/api/generate/models').then(r => r.json()).then(d => {
-                                    if (d.models) setFetchedModels(d.models);
-                                  });
+                                const switchData = await switchRes.json().catch(() => ({}));
+                                if (!switchRes.ok || !switchData.success) {
+                                  throw new Error(switchData.error || t('modelSwitchFailed') || 'Model switch failed');
                                 }
-                              } catch {}
-                              setModelSwitchStatus(null);
+                                lmEditingRef.current = false;
+                                await refreshModels();
+                                updateModelSwitchStatus(null);
+                              } catch (error) {
+                                setSelectedModel(prevModel);
+                                if (prevModel) localStorage.setItem('ace-model', prevModel);
+                                else localStorage.removeItem('ace-model');
+                                updateModelSwitchStatus(
+                                  error instanceof Error
+                                    ? error.message
+                                    : (t('modelSwitchError') || 'Model switch error'),
+                                );
+                                setTimeout(() => updateModelSwitchStatus(null), 5000);
+                              }
                             }
                           }
                         }}
@@ -2177,98 +2046,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
           />
         </div>
 
-        {/* LORA CONTROL PANEL */}
-        {customMode && (
-          <>
-            <button
-              onClick={() => setShowLoraPanel(!showLoraPanel)}
-              className="w-full flex items-center justify-between px-4 py-3 bg-white dark:bg-suno-card rounded-xl border border-zinc-200 dark:border-white/5 text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-white/5 transition-colors"
-            >
-              <div className="flex items-center gap-2">
-                <Sliders size={16} className="text-zinc-500" />
-                <span>LoRA</span>
-              </div>
-              <ChevronDown size={16} className={`text-zinc-500 transition-transform ${showLoraPanel ? 'rotate-180' : ''}`} />
-            </button>
-
-            {showLoraPanel && (
-              <div className="bg-white dark:bg-suno-card rounded-xl border border-zinc-200 dark:border-white/5 p-4 space-y-4">
-                {/* LoRA Path Input */}
-                <div className="space-y-2">
-                  <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{t('loraPath')}</label>
-                  <input
-                    type="text"
-                    value={loraPath}
-                    onChange={(e) => setLoraPath(e.target.value)}
-                    placeholder={t('loraPathPlaceholder')}
-                    className="w-full bg-zinc-50 dark:bg-black/20 border border-zinc-200 dark:border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-900 dark:text-white placeholder-zinc-400 dark:placeholder-zinc-600 focus:outline-none focus:border-pink-500 dark:focus:border-pink-500 transition-colors"
-                  />
-                </div>
-
-                {/* LoRA Load/Unload Toggle */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between py-2 border-t border-zinc-100 dark:border-white/5">
-                    <div className="flex items-center gap-2">
-                      <div className={`w-2 h-2 rounded-full ${
-                        loraLoaded ? 'bg-green-500 animate-pulse' : 'bg-red-500'
-                      }`}></div>
-                      <span className={`text-xs font-medium ${
-                        loraLoaded ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'
-                      }`}>
-                        {loraLoaded ? t('loraLoaded') : t('loraUnloaded')}
-                      </span>
-                    </div>
-                    <button
-                      onClick={handleLoraToggle}
-                      disabled={!loraPath.trim() || isLoraLoading}
-                      className={`px-4 py-2 rounded-lg text-xs font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
-                        loraLoaded
-                          ? 'bg-gradient-to-r from-green-500 to-emerald-600 text-white shadow-lg shadow-green-500/20 hover:from-green-600 hover:to-emerald-700'
-                          : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-700'
-                      }`}
-                    >
-                      {isLoraLoading ? '...' : (loraLoaded ? t('loraUnload') : t('loraLoad'))}
-                    </button>
-                  </div>
-                  {loraError && (
-                    <div className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 px-2 py-1 rounded">
-                      {loraError}
-                    </div>
-                  )}
-                </div>
-
-                {/* Use LoRA Checkbox (enable/disable without unloading) */}
-                <div className={`flex items-center justify-between py-2 border-t border-zinc-100 dark:border-white/5 ${!loraLoaded ? 'opacity-40 pointer-events-none' : ''}`}>
-                  <label className="flex items-center gap-2 text-xs font-medium text-zinc-600 dark:text-zinc-400 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={loraEnabled}
-                      onChange={handleLoraEnabledToggle}
-                      disabled={!loraLoaded}
-                      className="accent-pink-600"
-                    />
-                    Use LoRA
-                  </label>
-                </div>
-
-                {/* LoRA Scale Slider */}
-                <div className={!loraLoaded || !loraEnabled ? 'opacity-40 pointer-events-none' : ''}>
-                  <EditableSlider
-                    label={t('loraScale')}
-                    value={loraScale}
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    onChange={handleLoraScaleChange}
-                    formatDisplay={(val) => val.toFixed(2)}
-                    helpText={t('loraScaleDescription')}
-                  />
-                </div>
-              </div>
-            )}
-          </>
-        )}
-
         {/* ADVANCED SETTINGS */}
         <button
           onClick={() => setShowAdvanced(!showAdvanced)}
@@ -2514,20 +2291,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               </div>
             </div>
 
-            {/* LM Backend */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{t('lmBackendLabel') || 'LM Backend'}</label>
-              <select
-                value={lmBackend}
-                onChange={e => { setLmBackend(e.target.value as 'pt' | 'vllm'); lmEditingRef.current = true; }}
-                className="w-full bg-zinc-50 dark:bg-black/20 border border-zinc-200 dark:border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-900 dark:text-white focus:outline-none cursor-pointer [&>option]:bg-white [&>option]:dark:bg-zinc-800 [&>option]:text-zinc-900 [&>option]:dark:text-white"
-              >
-                <option value="vllm">{t('lmBackendVllm') || 'VLLM (~9.2 GB VRAM)'}</option>
-                <option value="pt">{t('lmBackendPt') || 'PT (~1.6 GB VRAM)'}</option>
-              </select>
-              <p className="text-[10px] text-zinc-500">{t('lmBackendHint') || 'vLLM uses CUDA graphs for faster LLM inference'}</p>
-            </div>
-
             {/* LM Model */}
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{t('lmModelLabel')}</label>
@@ -2536,9 +2299,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
                 onChange={(e) => { setLmModel(e.target.value); lmEditingRef.current = true; }}
                 className="w-full bg-zinc-50 dark:bg-black/20 border border-zinc-200 dark:border-white/10 rounded-lg px-2 py-1.5 text-xs text-zinc-900 dark:text-white focus:outline-none cursor-pointer [&>option]:bg-white [&>option]:dark:bg-zinc-800 [&>option]:text-zinc-900 [&>option]:dark:text-white"
               >
-                <option value="acestep-5Hz-lm-0.6B">{t('lmModel06B')}</option>
-                <option value="acestep-5Hz-lm-1.7B">{t('lmModel17B')}</option>
-                <option value="acestep-5Hz-lm-4B">{t('lmModel4B')}</option>
+                <option value="">Disabled</option>
+                {fetchedLmModels.map(model => (
+                  <option key={model.name} value={model.name}>{model.name}</option>
+                ))}
               </select>
               <p className="text-[10px] text-zinc-500">{t('lmModelHint')}</p>
             </div>
@@ -2546,27 +2310,28 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
             {/* Apply LM Settings button */}
             <button
               type="button"
-              disabled={!!modelSwitchStatus || !lmModel}
+              disabled={!!modelSwitchStatus}
               onClick={async () => {
-                if (!token || !lmModel) return;
-                setModelSwitchStatus(`${t('applyingLmSettings') || 'Restarting pipeline'}...`);
+                if (!token) return;
+                updateModelSwitchStatus(t('selectingLmDefault') || 'Selecting LM default...');
                 try {
                   const res = await fetch('/api/generate/switch-model', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-                    body: JSON.stringify({ model: selectedModel, lmModel, lmBackend }),
+                    body: JSON.stringify({ model: selectedModel, lmModel, initLlm: !!lmModel }),
                   });
                   const data = await res.json();
-                  if (data.success) {
-                    setModelSwitchStatus('');
+                  if (res.ok && data.success) {
+                    updateModelSwitchStatus(null);
                     lmEditingRef.current = false; // re-sync from server on next poll
+                    await refreshModels();
                   } else {
-                    setModelSwitchStatus(data.error || 'Failed');
-                    setTimeout(() => setModelSwitchStatus(''), 5000);
+                    updateModelSwitchStatus(data.error || t('modelSwitchFailed') || 'Model switch failed');
+                    setTimeout(() => updateModelSwitchStatus(null), 5000);
                   }
                 } catch (err) {
-                  setModelSwitchStatus('Error');
-                  setTimeout(() => setModelSwitchStatus(''), 5000);
+                  updateModelSwitchStatus(t('modelSwitchError') || 'Model switch error');
+                  setTimeout(() => updateModelSwitchStatus(null), 5000);
                 }
               }}
               className={`w-full py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-2 ${modelSwitchStatus ? 'bg-purple-800 text-purple-300 cursor-wait' : 'bg-purple-600 hover:bg-purple-700 text-white'}`}
@@ -2574,7 +2339,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
               {modelSwitchStatus ? (
                 <><Loader2 size={12} className="animate-spin" /> {modelSwitchStatus}</>
               ) : (
-                t('applyLmSettings') || 'Apply LM Settings (restart pipeline)'
+                t('applyLmDefault') || 'Apply LM default'
               )}
             </button>
 
@@ -2608,11 +2373,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({
 
             {/* Thinking Toggle */}
             <div className="flex items-center justify-between py-2 border-t border-zinc-100 dark:border-white/5">
-              <span className={`text-xs font-medium ${loraLoaded ? 'text-zinc-400 dark:text-zinc-600' : 'text-zinc-600 dark:text-zinc-400'}`} title={t('hintThinkingCot') || 'Lets the lyric model reason about structure and metadata. Slightly slower.'}>{t('thinkingCot')}</span>
+              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400" title={t('hintThinkingCot') || 'Lets the lyric model reason about structure and metadata. Slightly slower.'}>{t('thinkingCot')}</span>
               <button
-                onClick={() => !loraLoaded && setThinking(!thinking)}
-                disabled={loraLoaded}
-                className={`w-10 h-5 rounded-full flex items-center transition-colors duration-200 px-0.5 border border-zinc-200 dark:border-white/5 ${thinking ? 'bg-pink-600' : 'bg-zinc-300 dark:bg-black/40'} ${loraLoaded ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                onClick={() => setThinking(!thinking)}
+                className={`w-10 h-5 rounded-full flex items-center transition-colors duration-200 px-0.5 border border-zinc-200 dark:border-white/5 ${thinking ? 'bg-pink-600' : 'bg-zinc-300 dark:bg-black/40'} cursor-pointer`}
               >
                 <div className={`w-4 h-4 rounded-full bg-white transform transition-transform duration-200 shadow-sm ${thinking ? 'translate-x-5' : 'translate-x-0'}`} />
               </button>
