@@ -116,20 +116,10 @@ async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> 
 
   try {
     if (existsSync(filePath)) {
-      // Gradio Audio component uses type="filepath" — Python gets a path string.
-      // Copy file into Gradio's temp directory with correct filename+extension.
-      // Return FileData pointing to the temp copy — Gradio recognizes its own
-      // temp paths and passes them directly to Python without re-downloading.
-      const filename = path.basename(filePath);
-      const gradioTmpDir = path.resolve(ACESTEP_DIR, '..', 'temp', 'gradio', `ref-${Date.now()}`);
-      await mkdir(gradioTmpDir, { recursive: true });
-      const tmpPath = path.join(gradioTmpDir, filename);
-      await copyFile(filePath, tmpPath);
-      return {
-        path: tmpPath,
-        orig_name: filename,
-        meta: { _type: 'gradio.FileData' },
-      };
+      // Upload the local file through the Gradio upload endpoint so the API
+      // receives a gradio-upload/{uuid}/{name} token inside its tmpDir —
+      // the only path resolveInputFile will accept.
+      return handle_file(filePath);
     }
     if (audioUrl.startsWith('http')) {
       return handle_file(audioUrl);
